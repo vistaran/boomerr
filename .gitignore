@@ -58,8 +58,6 @@ scratch/
 /public/storage
 /storage/*.key
 /vendor
-.env
-.env.*
 !.env.example
 !backend/.env.example
 !frontend/.env.example
@@ -73,10 +71,10 @@ npm-debug.log
 yarn-error.log
 /.fleet
 /.idea
-/.vscode
 /backend/vendor
 
 .agents
 
 AGENTS.md
 PROJECT.md
+config.bat
