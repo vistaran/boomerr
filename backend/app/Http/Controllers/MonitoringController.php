@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Domain;
+use App\Models\MonitorTarget;
 use App\Services\MonitoringService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -18,19 +19,18 @@ class MonitoringController extends Controller
     }
 
     /**
-     * Return active domains to be checked by remote edge probes.
+     * Return active deduplicated monitor targets to be checked by remote edge probes.
      */
     public function targets(Request $request)
     {
-        $domains = Domain::where('is_active', true)
-            ->whereNull('paused_reason')
-            ->select(['id', 'ulid', 'name', 'url', 'check_interval', 'status'])
+        $targets = MonitorTarget::where('is_active', true)
+            ->select(['id', 'normalized_url as url', 'effective_interval as check_interval', 'status'])
             ->get();
 
         return response()->json([
             'success' => true,
-            'count' => $domains->count(),
-            'data' => $domains,
+            'count' => $targets->count(),
+            'data' => $targets,
         ]);
     }
 
@@ -47,9 +47,14 @@ class MonitoringController extends Controller
             }
 
             $validated = $request->validate([
-                'website_id' => 'required|integer',
+                'website_id' => 'required_without:monitor_target_id|nullable|integer',
+                'monitor_target_id' => 'required_without:website_id|nullable|integer',
                 'status' => 'nullable|integer',
                 'response_time' => 'nullable|integer',
+                'dns_ms' => 'nullable|integer',
+                'tcp_ms' => 'nullable|integer',
+                'tls_ms' => 'nullable|integer',
+                'ttfb_ms' => 'nullable|integer',
                 'checked_at' => 'required|date',
                 'region' => 'nullable|string',
                 'aws_region' => 'nullable|string',
@@ -102,9 +107,14 @@ class MonitoringController extends Controller
                 'location' => 'nullable|string',
                 'source' => 'nullable|string',
                 'results' => 'required|array',
-                'results.*.website_id' => 'required|integer',
+                'results.*.website_id' => 'required_without:results.*.monitor_target_id|nullable|integer',
+                'results.*.monitor_target_id' => 'required_without:results.*.website_id|nullable|integer',
                 'results.*.status' => 'nullable|integer',
                 'results.*.response_time' => 'nullable|integer',
+                'results.*.dns_ms' => 'nullable|integer',
+                'results.*.tcp_ms' => 'nullable|integer',
+                'results.*.tls_ms' => 'nullable|integer',
+                'results.*.ttfb_ms' => 'nullable|integer',
                 'results.*.checked_at' => 'required|date',
                 'results.*.error' => 'nullable|string',
             ]);

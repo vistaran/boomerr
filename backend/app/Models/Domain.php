@@ -24,6 +24,7 @@ class Domain extends Model
 
     protected $fillable = [
         'workspace_id',
+        'monitor_target_id',
         'ulid',
         'name',
         'url',
@@ -49,12 +50,16 @@ class Domain extends Model
         'consecutive_down_alert_count',
         'check_interval',
         'next_check_at',
+        'monitoring_started_at',
+        'next_alert_eval_at',
     ];
 
     protected $casts = [
         'is_active'          => 'boolean',
         'check_interval'     => 'integer',
         'next_check_at'      => 'datetime',
+        'monitoring_started_at' => 'datetime',
+        'next_alert_eval_at' => 'datetime',
         'last_checked_at'    => 'datetime',
         'ssl_valid_from'     => 'datetime',
         'ssl_valid_to'       => 'datetime',
@@ -78,6 +83,31 @@ class Domain extends Model
     public function workspace()
     {
         return $this->company();
+    }
+
+    public function monitorTarget()
+    {
+        return $this->belongsTo(MonitorTarget::class, 'monitor_target_id');
+    }
+
+    /**
+     * Seed current health/SSL/WHOIS snapshot from an existing MonitorTarget
+     * when a new subscriber adds a domain that is already being monitored.
+     */
+    public function seedFromMonitorTarget(MonitorTarget $target): void
+    {
+        $this->status = $target->status ?? 'unknown';
+        $this->last_response_time_ms = $target->last_response_time_ms;
+        $this->last_response_status = $target->last_response_status;
+        $this->last_checked_at = $target->last_checked_at;
+        $this->ssl_issuer = $target->ssl_issuer;
+        $this->ssl_valid_from = $target->ssl_valid_from;
+        $this->ssl_valid_to = $target->ssl_valid_to;
+        $this->ssl_days_remaining = $target->ssl_days_remaining;
+        $this->ssl_last_checked_at = $target->ssl_last_checked_at;
+        $this->domain_expires_at = $target->domain_expires_at;
+        $this->domain_days_remaining = $target->domain_days_remaining;
+        $this->domain_last_checked_at = $target->domain_last_checked_at;
     }
 
     public function domainIntegrations()

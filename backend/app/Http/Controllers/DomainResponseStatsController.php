@@ -63,11 +63,11 @@ class DomainResponseStatsController extends Controller
 
             $data = \Illuminate\Support\Facades\Cache::remember($cacheKey, 15, function () use ($domain, $range, $start, $bucketSeconds, $bucketName, $labels, $formatExpr, $region) {
                 $rangeAgg = DomainStatusEvent::query()
+                    ->forDomain($domain)
                     ->selectRaw('
                 MIN(response_time_ms) as min_ms,
                 MAX(response_time_ms) as max_ms,
                 AVG(response_time_ms) as avg_ms')
-                    ->where('domain_id', $domain->id)
                     ->where('checked_at', '>=', $start)
                     ->whereNotNull('response_time_ms')
                     ->when($region && $region !== 'all', function ($query) use ($region) {
@@ -76,11 +76,11 @@ class DomainResponseStatsController extends Controller
                     ->first();
 
                 $rows = DomainStatusEvent::query()
+                    ->forDomain($domain)
                     ->select([
                         \Illuminate\Support\Facades\DB::raw("$formatExpr AS bucket_ts"),
                         \Illuminate\Support\Facades\DB::raw('AVG(response_time_ms) AS avg_ms'),
                     ])
-                    ->where('domain_id', $domain->id)
                     ->where('checked_at', '>=', $start)
                     ->whereNotNull('response_time_ms')
                     ->when($region && $region !== 'all', function ($query) use ($region) {

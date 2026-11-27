@@ -14,7 +14,7 @@ class PublicStatusPageController extends Controller
         $statusPage = StatusPage::where('slug', $slug)
             ->where('is_published', true)
             ->with(['domains' => function ($query) {
-                $query->select('domains.id', 'domains.url', 'domains.name', 'domains.last_response_status', 'domains.last_checked_at', 'domains.created_at');
+                $query->select('domains.id', 'domains.monitor_target_id', 'domains.monitoring_started_at', 'domains.url', 'domains.name', 'domains.last_response_status', 'domains.last_checked_at', 'domains.created_at');
             }])
             ->first();
 
@@ -26,10 +26,10 @@ class PublicStatusPageController extends Controller
         $thirtyDaysAgo = now()->subDays(30);
 
         $domainsData = $statusPage->domains->map(function ($domain) use ($thirtyDaysAgo, $now) {
-            // Get uptime events for the last 30 days
-            $events = DomainStatusEvent::where('domain_id', $domain->id)
-                ->where('created_at', '>=', $thirtyDaysAgo)
-                ->orderBy('created_at', 'asc')
+            // Get uptime events for the last 30 days, isolated to this domain's monitoring_started_at
+            $events = DomainStatusEvent::forDomain($domain)
+                ->where('checked_at', '>=', $thirtyDaysAgo)
+                ->orderBy('checked_at', 'asc')
                 ->get();
 
             // Calculate overall 30-day uptime and daily uptimes

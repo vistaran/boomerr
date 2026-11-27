@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Domain;
+use App\Models\MonitorTarget;
 use Aws\Lambda\LambdaClient;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -59,36 +60,37 @@ class MonitoringDispatcherService
     /**
      * Dispatch a website monitoring job to AWS Lambda asynchronously across all active regions.
      *
-     * @param Domain $domain
+     * @param Domain|MonitorTarget $target
      * @return void
      */
-    public function dispatchToLambda(Domain $domain): void
+    public function dispatchToLambda(Domain|MonitorTarget $target): void
     {
         $regions = $this->getActiveRegions();
+        $targetUrl = $target instanceof MonitorTarget ? $target->normalized_url : $target->url;
 
         if ($regions->isEmpty()) {
             Log::warning('No active monitoring regions found. Cannot dispatch lambda monitoring job.', [
-                'domain_id' => $domain->id,
-                'url' => $domain->url,
+                'target_id' => $target->id,
+                'url' => $targetUrl,
             ]);
             return;
         }
 
-        // Domain multi-region status is already verified by the caller (RunLambdaUptimeChecks)
-        Log::info("Dispatching Lambda checks across all active regions", ['domain_id' => $domain->id]);
+        Log::info("Dispatching Lambda checks across all active regions", ['target_id' => $target->id]);
 
         $promises = [];
 
         foreach ($regions as $region) {
             try {
                 $payload = json_encode([
-                    'website_id' => $domain->id,
-                    'url' => $domain->url,
+                    'website_id' => $target->id,
+                    'monitor_target_id' => $target instanceof MonitorTarget ? $target->id : $target->monitor_target_id,
+                    'url' => $targetUrl,
                 ]);
 
                 Log::info("Invoking Lambda", [
-                    'domain_id' => $domain->id, 
-                    'aws_region' => $region->aws_region, 
+                    'target_id' => $target->id,
+                    'aws_region' => $region->aws_region,
                     'function_name' => $region->lambda_function_name,
                     'payload' => $payload
                 ]);
@@ -101,8 +103,8 @@ class MonitoringDispatcherService
                 ]);
             } catch (Throwable $e) {
                 Log::error("Failed to dispatch monitoring job to Lambda in region {$region->aws_region}", [
-                    'domain_id' => $domain->id,
-                    'url' => $domain->url,
+                    'target_id' => $target->id,
+                    'url' => $targetUrl,
                     'lambda_function' => $region->lambda_function_name,
                     'error' => $e->getMessage(),
                 ]);
@@ -112,17 +114,17 @@ class MonitoringDispatcherService
         try {
             \GuzzleHttp\Promise\Utils::settle($promises)->wait();
         } catch (Throwable $e) {
-            Log::error("Failed waiting for async Lambda dispatches (single domain)", ['domain_id' => $domain->id, 'error' => $e->getMessage()]);
+            Log::error("Failed waiting for async Lambda dispatches (single target)", ['target_id' => $target->id, 'error' => $e->getMessage()]);
         }
     }
 
     /**
      * Dispatch a batch of website monitoring jobs to AWS Lambda asynchronously across all active regions.
      *
-     * @param \Illuminate\Support\Collection $domainsChunk
+     * @param \Illuminate\Support\Collection $targetsChunk
      * @return void
      */
-    public function dispatchBatchToLambda(\Illuminate\Support\Collection $domainsChunk): void
+    public function dispatchBatchToLambda(\Illuminate\Support\Collection $targetsChunk): void
     {
         $regions = $this->getActiveRegions();
 
@@ -131,12 +133,14 @@ class MonitoringDispatcherService
             return;
         }
 
-        Log::info("Dispatching Lambda batch checks across all active regions", ['batch_size' => $domainsChunk->count()]);
+        Log::info("Dispatching Lambda batch checks across all active regions", ['batch_size' => $targetsChunk->count()]);
 
-        $batchPayloadData = $domainsChunk->map(function ($domain) {
+        $batchPayloadData = $targetsChunk->map(function ($target) {
+            $isMonitorTarget = $target instanceof MonitorTarget;
             return [
-                'website_id' => $domain->id,
-                'url' => $domain->url,
+                'website_id' => $target->id,
+                'monitor_target_id' => $isMonitorTarget ? $target->id : $target->monitor_target_id,
+                'url' => $isMonitorTarget ? $target->normalized_url : $target->url,
             ];
         })->values()->toArray();
 

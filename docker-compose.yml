@@ -131,6 +131,19 @@ services:
     volumes:
       - storage_data:/var/www/html/storage:ro
 
+  phpmyadmin:
+    image: phpmyadmin:latest
+    restart: unless-stopped
+    ports:
+      - "${PMA_PORT:-8081}:80"
+    environment:
+      PMA_HOST: db
+      PMA_USER: ${DB_USERNAME:-boomerr}
+      PMA_PASSWORD: ${DB_PASSWORD:-secret_db_password}
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   mariadb_data:
   redis_data:

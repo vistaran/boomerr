@@ -179,9 +179,8 @@ class IncidentRecorderService
         $workspaceId = $user->currentWorkspaceId();
         $userRole = $user->roleInWorkspace($workspaceId) ?? 'member';
 
-        $latestResponseSubquery = DomainStatusEvent::select('response_time_ms')
-            ->whereColumn('domain_status_events.domain_id', 'system_logs.domain_id')
-            ->orderByDesc('domain_status_events.created_at')
+        $latestResponseSubquery = Domain::select('last_response_time_ms')
+            ->whereColumn('domains.id', 'system_logs.domain_id')
             ->limit(1);
 
         $query = SystemLog::query()

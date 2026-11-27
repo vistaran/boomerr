@@ -501,24 +501,24 @@ class DomainHealthService
                 }
             }
         }
-        // Link incident_id to recent DomainStatusEvent or create one if not yet recorded
+        // Record fallback status event only if no recent shared event exists for this target
         try {
-            $recentEvent = DomainStatusEvent::where('domain_id', $domain->id)
-                ->where('region', $region)
-                ->latest('id')
-                ->first();
+            $hasRecentEvent = $domain->monitor_target_id
+                ? DomainStatusEvent::where('monitor_target_id', $domain->monitor_target_id)
+                    ->where('region', $region)
+                    ->where('checked_at', '>=', now()->subMinutes(2))
+                    ->exists()
+                : DomainStatusEvent::where('domain_id', $domain->id)
+                    ->where('region', $region)
+                    ->where('checked_at', '>=', now()->subMinutes(2))
+                    ->exists();
 
-            if ($recentEvent) {
-                if ($incident && !$recentEvent->incident_id) {
-                    $recentEvent->incident_id = $incident->id;
-                    $recentEvent->save();
-                }
-            } else {
+            if (!$hasRecentEvent) {
                 DomainStatusEvent::create([
-                    'domain_id' => $domain->id,
+                    'domain_id' => $domain->monitor_target_id ? null : $domain->id,
+                    'monitor_target_id' => $domain->monitor_target_id,
                     'status' => $domain->status ?? 'unknown',
                     'response_time_ms' => $domain->last_response_time_ms,
-                    'incident_id' => $incident->id ?? null,
                     'check_source' => 'external',
                     'checked_at' => now(),
                     'http_status' => $httpStatus ?? null,

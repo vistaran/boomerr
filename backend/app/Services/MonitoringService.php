@@ -2,146 +2,258 @@
 
 namespace App\Services;
 
+use App\Jobs\ProcessExternalUptimeResultJob;
 use App\Models\Domain;
-use Illuminate\Support\Facades\DB;
+use App\Models\DomainStatusEvent;
+use App\Models\MonitoringRegion;
+use App\Models\MonitorTarget;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class MonitoringService
 {
     /**
-     * Store a monitoring result and update the domain status.
-     * 
-     * @param array $data Expected format: ['website_id' => int, 'status' => int, 'response_time' => int, 'checked_at' => string]
-     * @return void
+     * Get cached active monitoring regions.
+     *
+     * @return array<int, string>
+     */
+    protected function getActiveRegionNames(): array
+    {
+        return Cache::remember('monitoring_active_regions', 60, function () {
+            return MonitoringRegion::where('is_active', true)->pluck('aws_region')->toArray();
+        });
+    }
+
+    /**
+     * Resolve a MonitorTarget from either monitor_target_id or legacy website_id.
+     */
+    protected function resolveTarget(?int $targetId, ?int $websiteId): ?MonitorTarget
+    {
+        if ($targetId) {
+            $target = MonitorTarget::find($targetId);
+            if ($target) {
+                return $target;
+            }
+        }
+
+        if ($websiteId) {
+            $target = MonitorTarget::find($websiteId);
+            if ($target) {
+                return $target;
+            }
+
+            // Legacy fallback if a caller passed a Domain ID
+            $domain = Domain::with('monitorTarget')->find($websiteId);
+            if ($domain?->monitorTarget) {
+                return $domain->monitorTarget;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Store a monitoring result for a deduplicated MonitorTarget and fan out to active subscribers.
      */
     public function storeResult(array $data): void
     {
-        \Illuminate\Support\Facades\Log::info("Storing monitoring result", ['data' => $data]);
+        Log::info('Storing monitoring result', ['data' => $data]);
 
         DB::transaction(function () use ($data) {
             $checkedAt = Carbon::parse($data['checked_at'])->format('Y-m-d H:i:s');
+            $target = $this->resolveTarget(
+                isset($data['monitor_target_id']) ? (int) $data['monitor_target_id'] : null,
+                isset($data['website_id']) ? (int) $data['website_id'] : null
+            );
 
-            // Update the domain statistics with the latest result
-            $domain = Domain::find($data['website_id']);
-            if ($domain) {
-                if (!\App\Services\PlanLimitService::isDomainEligibleForMonitoring($domain)) {
-                    \Illuminate\Support\Facades\Log::info("Skipping monitoring result for ineligible domain", ['domain_id' => $domain->id]);
-                    return;
+            if (!$target || !$target->is_active) {
+                Log::info('Skipping monitoring result for missing or inactive target', [
+                    'monitor_target_id' => $data['monitor_target_id'] ?? null,
+                    'website_id' => $data['website_id'] ?? null,
+                ]);
+                return;
+            }
+
+            $region = $data['region'] ?? 'default';
+            $location = $data['location'] ?? self::getLocationFromRegion($region);
+
+            $httpStatus = $data['status'] ?? null;
+            $eventStatus = ($httpStatus !== null && $httpStatus >= 200 && $httpStatus < 400) ? 'up' : 'down';
+
+            // Idempotency: skip if this exact check was already recorded for this target
+            $alreadyRecorded = DomainStatusEvent::where('monitor_target_id', $target->id)
+                ->where('region', $region)
+                ->where('checked_at', $checkedAt)
+                ->exists();
+
+            if ($alreadyRecorded) {
+                Log::info('Skipping duplicate monitoring result', [
+                    'monitor_target_id' => $target->id,
+                    'region' => $region,
+                    'checked_at' => $checkedAt,
+                ]);
+                return;
+            }
+
+            $event = DomainStatusEvent::create([
+                'domain_id' => null,
+                'monitor_target_id' => $target->id,
+                'status' => $eventStatus,
+                'response_time_ms' => $data['response_time'] ?? null,
+                'dns_ms' => $data['dns_ms'] ?? null,
+                'tcp_ms' => $data['tcp_ms'] ?? null,
+                'tls_ms' => $data['tls_ms'] ?? null,
+                'ttfb_ms' => $data['ttfb_ms'] ?? null,
+                'region' => $region,
+                'location' => $location,
+                'checked_at' => $checkedAt,
+                'check_source' => $data['source'] ?? 'lambda',
+                'http_status' => $httpStatus,
+            ]);
+
+            $targetLastStatus = ($eventStatus === 'down' && isset($data['error']))
+                ? $data['error']
+                : $httpStatus;
+
+            Log::info('Created shared DomainStatusEvent', [
+                'event_id' => $event->id,
+                'monitor_target_id' => $target->id,
+                'region' => $region,
+                'source' => $data['source'] ?? 'lambda',
+            ]);
+
+            // Aggregate status across active regions for this MonitorTarget
+            $activeRegions = $target->use_lambda ? $this->getActiveRegionNames() : [];
+            $freshnessWindowMinutes = (int) config('monitoring.freshness_window_minutes', 3);
+            $freshnessThreshold = now()->subMinutes($freshnessWindowMinutes);
+
+            $latestEvents = [];
+            if (!empty($activeRegions)) {
+                $recentRegionEvents = DomainStatusEvent::where('monitor_target_id', $target->id)
+                    ->whereIn('region', $activeRegions)
+                    ->where('checked_at', '>=', $freshnessThreshold)
+                    ->orderByDesc('checked_at')
+                    ->orderByDesc('id')
+                    ->get();
+
+                foreach ($recentRegionEvents as $ev) {
+                    if (!isset($latestEvents[$ev->region])) {
+                        $latestEvents[$ev->region] = $ev;
+                    }
                 }
+            }
 
-                $region = $data['region'] ?? null;
-                $location = $data['location'] ?? null;
-
-                if ($region && !$location) {
-                    $location = self::getLocationFromRegion($region);
-                }
-
-                $httpStatus = $data['status'] ?? null;
-                $eventStatus = ($httpStatus !== null && $httpStatus >= 200 && $httpStatus < 300) ? 'up' : 'down';
-
-                // Idempotency: skip if this exact check was already recorded
-                $alreadyRecorded = \App\Models\DomainStatusEvent::where('domain_id', $domain->id)
-                    ->where('region', $region)
-                    ->where('checked_at', $checkedAt)
-                    ->exists();
-
-                if ($alreadyRecorded) {
-                    \Illuminate\Support\Facades\Log::info("Skipping duplicate monitoring result", ['domain_id' => $domain->id, 'region' => $region, 'checked_at' => $checkedAt]);
-                    return;
-                }
-
-                // Store in domain_status_events to keep the history correctly
-                $event = \App\Models\DomainStatusEvent::create([
-                    'domain_id' => $domain->id,
+            if (empty($latestEvents)) {
+                $latestEvents[] = (object) [
                     'status' => $eventStatus,
                     'response_time_ms' => $data['response_time'] ?? null,
-                    'region' => $region,
-                    'location' => $location,
                     'checked_at' => $checkedAt,
-                    'check_source' => $data['source'] ?? 'lambda',
-                    'http_status' => $httpStatus,
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]);
+                ];
+            }
 
-                // Store the error message on the domain if check failed
-                if ($eventStatus === 'down' && isset($data['error'])) {
-                    $domain->last_response_status = $data['error'];
-                } elseif ($eventStatus === 'up') {
-                    $domain->last_response_status = $httpStatus;
+            [$newStatus, $medianMs] = $this->aggregateEvents($latestEvents);
+            $isUp = ($newStatus === 'up');
+            $failureReason = $isUp
+                ? null
+                : ($data['error'] ?? ($httpStatus ? sprintf('HTTP %s', $httpStatus) : 'Domain unreachable'));
+
+            // Update canonical MonitorTarget snapshot
+            $target->status = $newStatus;
+            $target->last_response_status = $targetLastStatus;
+            $target->last_response_time_ms = $isUp ? $medianMs : null;
+            $target->last_checked_at = now();
+            $target->save();
+
+            // Fan out to all active subscribers of this MonitorTarget
+            $this->fanOutTargetResult(
+                $target,
+                $newStatus,
+                $httpStatus,
+                $failureReason,
+                $medianMs,
+                $region,
+                $location
+            );
+        });
+    }
+
+    /**
+     * Aggregate regional events into overall status and median response time.
+     *
+     * @param iterable<object> $events
+     * @return array{0: string, 1: ?int}
+     */
+    protected function aggregateEvents(iterable $events): array
+    {
+        $upCount = 0;
+        $upResponseTimes = [];
+
+        foreach ($events as $event) {
+            if ($event->status === 'up') {
+                $upCount++;
+                if ($event->response_time_ms !== null) {
+                    $upResponseTimes[] = $event->response_time_ms;
                 }
+            }
+        }
 
-                \Illuminate\Support\Facades\Log::info("Created DomainStatusEvent", ['event_id' => $event->id, 'region' => $region, 'source' => $data['source'] ?? 'lambda']);
+        $minHealthyRegions = (int) config('monitoring.min_healthy_regions', 1);
+        $isUp = $upCount >= $minHealthyRegions;
+        $newStatus = $isUp ? 'up' : 'down';
+        $medianMs = null;
 
-                // Aggregate domain status across all active regions
-                $activeRegions = \App\Models\MonitoringRegion::where('is_active', true)->pluck('aws_region')->toArray();
-                $freshnessWindowMinutes = config('monitoring.freshness_window_minutes', 2);
-                $freshnessThreshold = now()->subMinutes($freshnessWindowMinutes);
-                
-                $latestEvents = [];
-                if (!empty($activeRegions)) {
-                    foreach ($activeRegions as $r) {
-                        $latestEvent = \App\Models\DomainStatusEvent::where('domain_id', $domain->id)
-                            ->where('region', $r)
-                            ->where('checked_at', '>=', $freshnessThreshold)
-                            ->orderByDesc('checked_at')
-                            ->orderByDesc('id')
-                            ->first();
-                        
-                        if ($latestEvent) {
-                            $latestEvents[] = $latestEvent;
-                        }
-                    }
-                } else {
-                    // Fallback if no regions defined
-                    $latestEvents[] = (object) [
-                        'status' => $eventStatus,
-                        'response_time_ms' => $data['response_time'],
-                        'checked_at' => $checkedAt,
-                    ];
-                }
+        if ($isUp && count($upResponseTimes) > 0) {
+            sort($upResponseTimes);
+            $count = count($upResponseTimes);
+            $middleVal = (int) floor(($count - 1) / 2);
 
-                $upCount = 0;
-                $upResponseTimes = [];
-                $latestCheck = null;
+            if ($count % 2) {
+                $median = $upResponseTimes[$middleVal];
+            } else {
+                $median = ($upResponseTimes[$middleVal] + $upResponseTimes[$middleVal + 1]) / 2;
+            }
+            $medianMs = (int) round($median);
+        }
 
-                foreach ($latestEvents as $event) {
-                    if ($event->status === 'up') {
-                        $upCount++;
-                        if ($event->response_time_ms !== null) {
-                            $upResponseTimes[] = $event->response_time_ms;
-                        }
-                    }
+        return [$newStatus, $medianMs];
+    }
 
-                    if ($latestCheck === null || Carbon::parse($event->checked_at)->gt(Carbon::parse($latestCheck))) {
-                        $latestCheck = $event->checked_at;
-                    }
-                }
+    /**
+     * Fan out a MonitorTarget's aggregated status to all active Domain subscribers.
+     */
+    protected function fanOutTargetResult(
+        MonitorTarget $target,
+        string $newStatus,
+        ?int $httpStatus,
+        ?string $failureReason,
+        ?int $medianMs,
+        string $region,
+        string $location
+    ): void {
+        $subscribers = $target->activeDomains()->get();
+        if ($subscribers->isEmpty()) {
+            return;
+        }
 
-                $minHealthyRegions = config('monitoring.min_healthy_regions', 1);
-                $isUp = $upCount >= $minHealthyRegions;
-                $newStatus = $isUp ? 'up' : 'down';
-                $medianMs = null;
+        $stableDomainIds = [];
+        $now = now();
 
-                if ($isUp && count($upResponseTimes) > 0) {
-                    sort($upResponseTimes);
-                    $count = count($upResponseTimes);
-                    $middleVal = (int) floor(($count - 1) / 2);
+        foreach ($subscribers as $domain) {
+            $isStatusChanged = $domain->status !== $newStatus;
+            $isCurrentlyDown = $domain->status === 'down';
+            $isInitialCheck = empty($domain->status) || $domain->status === 'unknown';
 
-                    if ($count % 2) {
-                        $median = $upResponseTimes[$middleVal];
-                    } else {
-                        $low = $upResponseTimes[$middleVal];
-                        $high = $upResponseTimes[$middleVal + 1];
-                        $median = ($low + $high) / 2;
-                    }
-                    $medianMs = (int) round($median);
-                }
+            // Respect subscriber's own plan cadence for alert/failure evaluation when not transitioning
+            $evalDue = $domain->next_alert_eval_at === null || $domain->next_alert_eval_at->lte($now);
 
-                $failureReason = $isUp ? null : ($data['error'] ?? ($httpStatus ? sprintf('HTTP %s', $httpStatus) : 'Domain unreachable'));
+            if ($isStatusChanged || $isInitialCheck || ($isCurrentlyDown && $evalDue)) {
+                $domain->next_alert_eval_at = $now->copy()->addMinutes($domain->getEffectiveCheckInterval());
+                $domain->save();
 
-                app(\App\Services\DomainHealthService::class)->processExternalUptimeResult(
-                    $domain,
+                ProcessExternalUptimeResultJob::dispatch(
+                    $domain->id,
                     $newStatus,
                     $httpStatus,
                     $failureReason,
@@ -149,8 +261,21 @@ class MonitoringService
                     $region,
                     $location
                 );
+            } else {
+                $stableDomainIds[] = $domain->id;
             }
-        });
+        }
+
+        if (!empty($stableDomainIds)) {
+            $updateData = [
+                'last_checked_at' => $now,
+                'last_response_status' => $target->last_response_status,
+            ];
+            if ($newStatus === 'up') {
+                $updateData['last_response_time_ms'] = $medianMs;
+            }
+            Domain::whereIn('id', $stableDomainIds)->update($updateData);
+        }
     }
 
     public static function getLocationFromRegion(string $region): string
@@ -184,61 +309,64 @@ class MonitoringService
     }
 
     /**
-     * Store a batch of monitoring results and update the domain statuses.
-     * 
-     * @param array $batchData Expected format: ['region' => string, 'results' => [...]]
-     * @return void
+     * Store a batch of monitoring results asynchronously.
      */
     public function storeBatchResults(array $batchData): void
     {
-        \Illuminate\Support\Facades\Log::info("Dispatching batch monitoring results to queue", ['count' => count($batchData['results'] ?? [])]);
+        Log::info('Dispatching batch monitoring results to queue', ['count' => count($batchData['results'] ?? [])]);
         \App\Jobs\ProcessBatchUptimeResultsJob::dispatch($batchData);
     }
 
     /**
-     * Synchronously process a batch of monitoring results and update the domain statuses.
-     * 
-     * @param array $batchData Expected format: ['region' => string, 'results' => [...]]
-     * @return void
+     * Synchronously process a batch of monitoring results for deduplicated MonitorTargets.
      */
     public function processBatchResultsSync(array $batchData): void
     {
-        \Illuminate\Support\Facades\Log::info("Processing batch monitoring results sync", ['count' => count($batchData['results'] ?? [])]);
+        Log::info('Processing batch monitoring results sync', ['count' => count($batchData['results'] ?? [])]);
 
         DB::transaction(function () use ($batchData) {
-            $region = $batchData['region'] ?? null;
-            $location = $batchData['location'] ?? null;
+            $region = $batchData['region'] ?? 'default';
+            $location = $batchData['location'] ?? self::getLocationFromRegion($region);
             $source = $batchData['source'] ?? 'lambda';
 
-            if ($region && !$location) {
-                $location = self::getLocationFromRegion($region);
+            $requestedIds = [];
+            foreach ($batchData['results'] ?? [] as $res) {
+                $id = $res['monitor_target_id'] ?? $res['website_id'] ?? null;
+                if ($id !== null) {
+                    $requestedIds[] = (int) $id;
+                }
             }
+            $requestedIds = array_unique($requestedIds);
 
-            $requestedDomainIds = array_column($batchData['results'] ?? [], 'website_id');
-            $validDomainIds = \App\Models\Domain::whereIn('id', $requestedDomainIds)->pluck('id')->toArray();
-            $validDomainIdsMap = array_flip($validDomainIds);
+            $targets = MonitorTarget::whereIn('id', $requestedIds)
+                ->where('is_active', true)
+                ->get()
+                ->keyBy('id');
 
-            $domainIds = [];
+            $targetIds = [];
             $eventsToInsert = [];
-            $domainUpdates = []; // To keep track of the latest checks for domains
+            $targetUpdates = [];
 
-            foreach ($batchData['results'] as $result) {
-                $domainId = $result['website_id'];
-
-                if (!isset($validDomainIdsMap[$domainId])) {
+            foreach ($batchData['results'] ?? [] as $result) {
+                $targetId = (int) ($result['monitor_target_id'] ?? $result['website_id'] ?? 0);
+                if (!isset($targets[$targetId])) {
                     continue;
                 }
 
-                $domainIds[] = $domainId;
-
+                $targetIds[] = $targetId;
                 $checkedAt = Carbon::parse($result['checked_at'])->format('Y-m-d H:i:s');
                 $httpStatus = $result['status'] ?? null;
-                $eventStatus = ($httpStatus !== null && $httpStatus >= 200 && $httpStatus < 300) ? 'up' : 'down';
+                $eventStatus = ($httpStatus !== null && $httpStatus >= 200 && $httpStatus < 400) ? 'up' : 'down';
 
                 $eventsToInsert[] = [
-                    'domain_id' => $domainId,
+                    'domain_id' => null,
+                    'monitor_target_id' => $targetId,
                     'status' => $eventStatus,
                     'response_time_ms' => $result['response_time'] ?? null,
+                    'dns_ms' => $result['dns_ms'] ?? null,
+                    'tcp_ms' => $result['tcp_ms'] ?? null,
+                    'tls_ms' => $result['tls_ms'] ?? null,
+                    'ttfb_ms' => $result['ttfb_ms'] ?? null,
                     'region' => $region,
                     'location' => $location,
                     'checked_at' => $checkedAt,
@@ -248,9 +376,11 @@ class MonitoringService
                     'updated_at' => now(),
                 ];
 
-                $domainUpdates[$domainId] = [
-                    'last_response_status' => $eventStatus === 'down' && isset($result['error']) ? $result['error'] : $httpStatus,
-                    'checked_at' => $checkedAt
+                $targetUpdates[$targetId] = [
+                    'last_response_status' => ($eventStatus === 'down' && isset($result['error'])) ? $result['error'] : $httpStatus,
+                    'checked_at' => $checkedAt,
+                    'status' => $eventStatus,
+                    'response_time_ms' => $result['response_time'] ?? null,
                 ];
             }
 
@@ -258,145 +388,80 @@ class MonitoringService
                 return;
             }
 
-            // Pre-check for already inserted events to ensure idempotency on batch retry
-            $existingKeys = \App\Models\DomainStatusEvent::whereIn('domain_id', array_unique($domainIds))
+            $uniqueTargetIds = array_unique($targetIds);
+
+            $existingKeys = DomainStatusEvent::whereIn('monitor_target_id', $uniqueTargetIds)
                 ->where('region', $region)
                 ->where('checked_at', '>=', now()->subMinutes(10))
-                ->get()
-                ->mapWithKeys(fn($e) => ["{$e->domain_id}_{$e->checked_at}" => true]);
+                ->get(['monitor_target_id', 'checked_at'])
+                ->mapWithKeys(fn($e) => ["{$e->monitor_target_id}_{$e->checked_at->format('Y-m-d H:i:s')}" => true]);
 
             $filteredEventsToInsert = [];
             foreach ($eventsToInsert as $event) {
-                $key = "{$event['domain_id']}_{$event['checked_at']}";
+                $key = "{$event['monitor_target_id']}_{$event['checked_at']}";
                 if (!isset($existingKeys[$key])) {
                     $filteredEventsToInsert[] = $event;
                 }
             }
 
-            // Bulk insert only non-duplicate events
             if (!empty($filteredEventsToInsert)) {
-                \App\Models\DomainStatusEvent::insert($filteredEventsToInsert);
+                DomainStatusEvent::insert($filteredEventsToInsert);
             }
 
-            // Fetch domains that need updating
-            $domains = Domain::whereIn('id', array_unique($domainIds))->get()->keyBy('id');
-
-            $activeRegions = \App\Models\MonitoringRegion::where('is_active', true)->pluck('aws_region')->toArray();
-            $freshnessWindowMinutes = config('monitoring.freshness_window_minutes', 2);
+            $activeRegions = $this->getActiveRegionNames();
+            $freshnessWindowMinutes = (int) config('monitoring.freshness_window_minutes', 3);
             $freshnessThreshold = now()->subMinutes($freshnessWindowMinutes);
-            $minHealthyRegions = config('monitoring.min_healthy_regions', 1);
 
-            // Fetch recent events for all these domains across active regions to prevent N+1
-            // We use DB facade for efficiency or a subquery. 
-            // A simpler approach for limited batch size (max 50) is to query all recent events for these domains.
-            $recentEvents = \App\Models\DomainStatusEvent::whereIn('domain_id', array_unique($domainIds))
-                ->whereIn('region', $activeRegions ?: ['fallback'])
+            $recentEvents = DomainStatusEvent::whereIn('monitor_target_id', $uniqueTargetIds)
+                ->whereIn('region', $activeRegions ?: [$region])
                 ->where('checked_at', '>=', $freshnessThreshold)
-                ->orderBy('checked_at', 'desc')
-                ->orderBy('id', 'desc')
+                ->orderByDesc('checked_at')
+                ->orderByDesc('id')
                 ->get()
-                ->groupBy('domain_id');
+                ->groupBy('monitor_target_id');
 
-            $stableDomainsToUpdate = [];
-
-            foreach ($domains as $domainId => $domain) {
-                $domainEvents = $recentEvents->get($domainId, collect());
-                
-                // Group by region and get the latest
+            foreach ($targets as $targetId => $target) {
+                $targetEvents = $recentEvents->get($targetId, collect());
                 $latestEventsByRegion = [];
-                foreach ($domainEvents as $event) {
+
+                foreach ($targetEvents as $event) {
                     if (!isset($latestEventsByRegion[$event->region])) {
                         $latestEventsByRegion[$event->region] = $event;
                     }
                 }
 
-                if (empty($latestEventsByRegion)) {
-                    // Fallback to the current event if no regions are configured or if region doesn't match
-                    $currentUpdate = $domainUpdates[$domainId];
+                if (empty($latestEventsByRegion) && isset($targetUpdates[$targetId])) {
                     $latestEventsByRegion[] = (object) [
-                        'status' => $currentUpdate['last_response_status'] === 'up' || (is_numeric($currentUpdate['last_response_status']) && $currentUpdate['last_response_status'] >= 200 && $currentUpdate['last_response_status'] < 300) ? 'up' : 'down',
-                        'response_time_ms' => null, // We don't have it easily here without mapping, but it's a fallback
-                        'checked_at' => $currentUpdate['checked_at']
+                        'status' => $targetUpdates[$targetId]['status'],
+                        'response_time_ms' => $targetUpdates[$targetId]['response_time_ms'],
+                        'checked_at' => $targetUpdates[$targetId]['checked_at'],
                     ];
                 }
 
-                $upCount = 0;
-                $upResponseTimes = [];
-                $latestCheck = null;
+                [$newStatus, $medianMs] = $this->aggregateEvents($latestEventsByRegion);
+                $isUp = ($newStatus === 'up');
 
-                foreach ($latestEventsByRegion as $event) {
-                    if ($event->status === 'up') {
-                        $upCount++;
-                        if ($event->response_time_ms !== null) {
-                            $upResponseTimes[] = $event->response_time_ms;
-                        }
-                    }
-
-                    if ($latestCheck === null || Carbon::parse($event->checked_at)->gt(Carbon::parse($latestCheck))) {
-                        $latestCheck = $event->checked_at;
-                    }
-                }
-
-                $isUp = $upCount >= $minHealthyRegions;
-                $newStatus = $isUp ? 'up' : 'down';
-                $medianMs = null;
-
-                if ($isUp && count($upResponseTimes) > 0) {
-                    sort($upResponseTimes);
-                    $count = count($upResponseTimes);
-                    $middleVal = (int) floor(($count - 1) / 2);
-
-                    if ($count % 2) {
-                        $median = $upResponseTimes[$middleVal];
-                    } else {
-                        $low = $upResponseTimes[$middleVal];
-                        $high = $upResponseTimes[$middleVal + 1];
-                        $median = ($low + $high) / 2;
-                    }
-                    $medianMs = (int) round($median);
-                }
-
-                $lastStatus = $domainUpdates[$domainId]['last_response_status'] ?? null;
+                $lastStatus = $targetUpdates[$targetId]['last_response_status'] ?? null;
                 $httpStatus = is_numeric($lastStatus) ? (int) $lastStatus : null;
-                $failureReason = $isUp ? null : (is_string($lastStatus) ? $lastStatus : ($httpStatus ? sprintf('HTTP %s', $httpStatus) : 'Domain unreachable'));
+                $failureReason = $isUp
+                    ? null
+                    : (is_string($lastStatus) ? $lastStatus : ($httpStatus ? sprintf('HTTP %s', $httpStatus) : 'Domain unreachable'));
 
-                $isStatusChanged = $domain->status !== $newStatus;
-                $isCurrentlyDown = $domain->status === 'down';
-                $isInitialCheck = empty($domain->status);
+                $target->status = $newStatus;
+                $target->last_response_status = $lastStatus;
+                $target->last_response_time_ms = $isUp ? $medianMs : null;
+                $target->last_checked_at = now();
+                $target->save();
 
-                if ($isStatusChanged || $isCurrentlyDown || $isInitialCheck) {
-                    \App\Jobs\ProcessExternalUptimeResultJob::dispatch(
-                        $domain->id,
-                        $newStatus,
-                        $httpStatus,
-                        $failureReason,
-                        $medianMs,
-                        $region,
-                        $location
-                    );
-                } else {
-                    $stableDomainsToUpdate[] = [
-                        'id' => $domain->id,
-                        'last_response_time_ms' => $medianMs,
-                    ];
-                }
-            }
-
-            if (!empty($stableDomainsToUpdate)) {
-                $cases = [];
-                $ids = [];
-                foreach ($stableDomainsToUpdate as $data) {
-                    $id = (int) $data['id'];
-                    $ms = $data['last_response_time_ms'] === null ? 'NULL' : (int) $data['last_response_time_ms'];
-                    $cases[] = "WHEN id = {$id} THEN {$ms}";
-                    $ids[] = $id;
-                }
-                
-                $idsStr = implode(',', $ids);
-                $casesStr = implode(' ', $cases);
-                $now = now()->toDateTimeString();
-                
-                DB::statement("UPDATE domains SET last_response_time_ms = CASE {$casesStr} ELSE last_response_time_ms END, last_checked_at = '{$now}' WHERE id IN ({$idsStr})");
+                $this->fanOutTargetResult(
+                    $target,
+                    $newStatus,
+                    $httpStatus,
+                    $failureReason,
+                    $medianMs,
+                    $region,
+                    $location
+                );
             }
         });
     }

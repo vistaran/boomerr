@@ -77,23 +77,23 @@ class DashboardController extends Controller
             }
 
             if (!empty($missingDomainIds)) {
-                $queriedStats = DomainStatusEvent::whereIn('domain_id', $missingDomainIds)
-                    ->where('checked_at', '>=', $thirtyDaysAgo)
-                    ->selectRaw('domain_id, COUNT(*) as total_count, SUM(CASE WHEN status = "up" THEN 1 ELSE 0 END) as up_count')
-                    ->groupBy('domain_id')
-                    ->get();
+                $missingDomains = $domains->whereIn('id', $missingDomainIds);
 
-                foreach ($missingDomainIds as $dId) {
-                    $found = $queriedStats->firstWhere('domain_id', $dId);
-                    $totalCount = $found ? (int)$found->total_count : 0;
-                    $upCount = $found ? (int)$found->up_count : 0;
-                    $statObj = (object)[
+                foreach ($missingDomains as $missingDomain) {
+                    $statsRow = DomainStatusEvent::forDomain($missingDomain)
+                        ->where('checked_at', '>=', $thirtyDaysAgo)
+                        ->selectRaw('COUNT(*) as total_count, SUM(CASE WHEN status = "up" THEN 1 ELSE 0 END) as up_count')
+                        ->first();
+
+                    $totalCount = $statsRow ? (int) $statsRow->total_count : 0;
+                    $upCount = $statsRow ? (int) $statsRow->up_count : 0;
+                    $statObj = (object) [
                         'total_count' => $totalCount,
-                        'up_count' => $upCount
+                        'up_count' => $upCount,
                     ];
-                    $domainStatsMap->put($dId, $statObj);
+                    $domainStatsMap->put($missingDomain->id, $statObj);
                     Cache::put(
-                        "domain_{$dId}_30day_stats",
+                        "domain_{$missingDomain->id}_30day_stats",
                         ['total_count' => $totalCount, 'up_count' => $upCount],
                         now()->addMinutes(self::DOMAIN_30DAY_STATS_CACHE_TTL_MINUTES)
                     );
@@ -303,10 +303,20 @@ class DashboardController extends Controller
         $chartData = [];
         $domainIds = $domains->pluck('id')->all();
 
-        if (!empty($domainIds)) {
+        if ($domains->isNotEmpty()) {
             $twentyFourHoursAgo = $now->copy()->subHours(24);
+            $targetIds = $domains->pluck('monitor_target_id')->filter()->unique()->values()->all();
+            $legacyDomainIds = $domains->whereNull('monitor_target_id')->pluck('id')->all();
 
-            $events = DomainStatusEvent::whereIn('domain_id', $domainIds)
+            $events = DomainStatusEvent::query()
+                ->where(function ($q) use ($targetIds, $legacyDomainIds) {
+                    if (!empty($targetIds)) {
+                        $q->whereIn('monitor_target_id', $targetIds);
+                    }
+                    if (!empty($legacyDomainIds)) {
+                        $q->orWhereIn('domain_id', $legacyDomainIds);
+                    }
+                })
                 ->where(function ($q) use ($twentyFourHoursAgo) {
                     $q->where('checked_at', '>=', $twentyFourHoursAgo)
                       ->orWhere(function ($q2) use ($twentyFourHoursAgo) {
@@ -315,10 +325,11 @@ class DashboardController extends Controller
                 })
                 ->whereNotNull('response_time_ms')
                 ->where('response_time_ms', '>', 0)
-                ->select(['domain_id', 'response_time_ms', 'checked_at', 'created_at'])
+                ->select(['domain_id', 'monitor_target_id', 'response_time_ms', 'checked_at', 'created_at'])
                 ->get();
 
-            $domainIdToName = $domains->pluck('name', 'id')->all();
+            $domainsByTarget = $domains->whereNotNull('monitor_target_id')->groupBy('monitor_target_id');
+            $domainsById = $domains->keyBy('id');
 
             $hourlyData = [];
             foreach ($events as $event) {
@@ -328,16 +339,22 @@ class DashboardController extends Controller
                 }
                 $checkedAt = Carbon::parse($rawTime);
                 $hourKey = $checkedAt->format('Y-m-d H:00');
-                $dName = $domainIdToName[$event->domain_id] ?? null;
-                if (!$dName) {
-                    continue;
-                }
 
-                if (!isset($hourlyData[$hourKey][$dName])) {
-                    $hourlyData[$hourKey][$dName] = ['total' => 0, 'count' => 0];
+                $matchedDomains = $event->monitor_target_id
+                    ? ($domainsByTarget->get($event->monitor_target_id) ?? collect())
+                    : collect(isset($domainsById[$event->domain_id]) ? [$domainsById[$event->domain_id]] : []);
+
+                foreach ($matchedDomains as $matchedDomain) {
+                    if ($matchedDomain->monitoring_started_at && $checkedAt->lt($matchedDomain->monitoring_started_at)) {
+                        continue;
+                    }
+                    $dName = $matchedDomain->name;
+                    if (!isset($hourlyData[$hourKey][$dName])) {
+                        $hourlyData[$hourKey][$dName] = ['total' => 0, 'count' => 0];
+                    }
+                    $hourlyData[$hourKey][$dName]['total'] += (int) $event->response_time_ms;
+                    $hourlyData[$hourKey][$dName]['count'] += 1;
                 }
-                $hourlyData[$hourKey][$dName]['total'] += (int) $event->response_time_ms;
-                $hourlyData[$hourKey][$dName]['count'] += 1;
             }
 
             for ($i = 23; $i >= 0; $i--) {

@@ -34,9 +34,9 @@ class DomainStatusStatsController extends Controller
             $data = \Illuminate\Support\Facades\Cache::remember($cacheKey, 15, function () use ($domain, $start, $range, $bucketSeconds, $bucketLabel, $region) {
                 // Fetch status events with eager-loaded incident and select only required fields
                 $events = DomainStatusEvent::query()
-                    ->select(['id', 'domain_id', 'status', 'created_at', 'checked_at', 'incident_id', 'region'])
+                    ->forDomain($domain)
+                    ->select(['id', 'domain_id', 'monitor_target_id', 'status', 'created_at', 'checked_at', 'incident_id', 'region'])
                     ->with('incident:id,ulid')
-                    ->where('domain_id', $domain->id)
                     ->where('checked_at', '>=', $start)
                     ->when($region && $region !== 'all', function ($query) use ($region) {
                         $query->where('region', $region);
@@ -164,7 +164,7 @@ class DomainStatusStatsController extends Controller
             $regionalData = \Illuminate\Support\Facades\Cache::remember($cacheKey, 15, function () use ($domain, $activeRegions, $requestedRegion) {
                 // 1. Grouped query across all regions in a single database round-trip
                 $statsByRegion = DomainStatusEvent::query()
-                    ->where('domain_id', $domain->id)
+                    ->forDomain($domain)
                     ->where('checked_at', '>=', now()->subHours(24))
                     ->groupBy('region')
                     ->selectRaw('
@@ -183,9 +183,9 @@ class DomainStatusStatsController extends Controller
                 foreach ($activeRegions as $region) {
                     $awsRegion = $region->aws_region;
 
-                    // Query latest event per region using indexed (domain_id, region, checked_at)
+                    // Query latest event per region using indexed (monitor_target_id, region, checked_at)
                     $latestEvent = DomainStatusEvent::query()
-                        ->where('domain_id', $domain->id)
+                        ->forDomain($domain)
                         ->where('region', $awsRegion)
                         ->orderByDesc('checked_at')
                         ->orderByDesc('id')
@@ -217,7 +217,7 @@ class DomainStatusStatsController extends Controller
                     // If a specific region history is requested
                     if ($requestedRegion === $awsRegion) {
                         $history = DomainStatusEvent::query()
-                            ->where('domain_id', $domain->id)
+                            ->forDomain($domain)
                             ->where('region', $awsRegion)
                             ->orderByDesc('checked_at')
                             ->orderByDesc('id')
@@ -236,7 +236,7 @@ class DomainStatusStatsController extends Controller
                             ->values();
 
                         $incidents = DomainStatusEvent::query()
-                            ->where('domain_id', $domain->id)
+                            ->forDomain($domain)
                             ->where('region', $awsRegion)
                             ->where('status', 'down')
                             ->orderByDesc('checked_at')
