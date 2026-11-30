@@ -173,7 +173,7 @@ export default function PublicStatusPageView() {
                     </div>
 
                     {/* Uptime Bar */}
-                    <div className="flex gap-1 h-12 items-end">
+                    <div className="flex gap-1 items-center">
                       {domain.daily_bars.map((bar, index) => {
                         let barBg = 'bg-slate-700/50 hover:bg-slate-600';
                         let textCol = 'text-slate-400';
@@ -194,7 +194,7 @@ export default function PublicStatusPageView() {
                         return (
                           <div
                             key={index}
-                            className={`group flex-1 rounded-sm ${barBg} h-full transition-all duration-200 cursor-pointer relative hover:-translate-y-0.5`}
+                            className={`group flex-1 aspect-square rounded-sm ${barBg} transition-all duration-200 cursor-pointer relative hover:-translate-y-0.5`}
                           >
                             {/* Custom Tooltip */}
                             <div className="absolute bottom-full mb-3 left-1/2 -translate-x-1/2 px-3 py-2 bg-slate-800 text-slate-200 text-xs rounded-lg shadow-xl opacity-0 group-hover:opacity-100 pointer-events-none whitespace-nowrap z-20 transition-all duration-200 ring-1 ring-white/10 scale-95 group-hover:scale-100 origin-bottom">
