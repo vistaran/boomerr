@@ -115,6 +115,23 @@ Self-hosted deployments run without artificial endpoint limits, paywalls, or ext
 
 ---
 
+## 🧰 Tools Included
+
+Boomerr includes a suite of standalone diagnostic and web utilities built directly into the platform:
+
+| Tool | Capability |
+|---|---|
+| **Ad Landing Page Health Checker** | Audits destination URLs for downtime, mobile TTFB latency, SSL expiry, and conversion pixel reachability. |
+| **Instant Uptime & Latency Check** | Performs one-off HTTP/HTTPS reachability tests with status code inspection, server headers, and DNS timing. |
+| **Global DNS Lookup & Propagation** | Queries A, AAAA, MX, CNAME, TXT, and NS records with live propagation checks across 20+ worldwide DNS resolvers. |
+| **SSL/TLS Certificate Checker** | Inspects certificate expiration countdowns, Certificate Authority (CA) chains, cipher suites, and SAN domains. |
+| **Shopify Store & Theme Detector** | Identifies active themes, installed apps, tracking scripts, and platform technologies for any Shopify storefront. |
+| **Uptime Status Badge Generator** | Generates dynamic, live SVG/Markdown uptime badges for embedding into GitHub READMEs, docs, and footers. |
+| **Ad Spend Wastage Calculator** | Estimates lost advertising budget and wasted PPC clicks when landing pages or checkout flows go offline. |
+| **SEO, AEO & GEO Readiness Audits** | Evaluates on-page SEO signals, Core Web Vitals, entity clarity, and AI search visibility (ChatGPT, Perplexity, Gemini, `llms.txt`). |
+
+---
+
 ## 🚀 Quickstart
 
 ### Prerequisites
